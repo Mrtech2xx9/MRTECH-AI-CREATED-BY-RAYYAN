@@ -140,60 +140,79 @@ export const App: React.FC = () => {
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [showOnboarding, setShowOnboarding] = useState(false);
 
-  // Synchronize Firebase Auth state on initialization and changes
+  // Synchronize Firebase Auth state on initialization and handle redirect result
   useEffect(() => {
-    checkRedirectAuthResult().catch((e) => console.warn('Redirect check notice:', e));
+    let isMounted = true;
+    let authUnsubscribe: (() => void) | undefined;
 
-    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      if (firebaseUser) {
-        try {
-          const profile = await syncUserProfile(firebaseUser);
-          setUser(profile);
-          localStorage.setItem('mrtech_user', JSON.stringify(profile));
-
-          // Sync saved conversations from Firestore
-          try {
-            const remoteConvs = await fetchUserConversationsFromFirestore(profile.uid);
-            if (remoteConvs && remoteConvs.length > 0) {
-              setConversations((prev) => {
-                const convMap = new Map<string, Conversation>();
-                remoteConvs.forEach((c) => convMap.set(c.id, c));
-                prev.forEach((c) => {
-                  const existing = convMap.get(c.id);
-                  if (!existing || new Date(c.updatedAt || 0).getTime() > new Date(existing.updatedAt || 0).getTime()) {
-                    convMap.set(c.id, c);
-                  }
-                });
-                return Array.from(convMap.values()).sort(
-                  (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
-                );
-              });
-            }
-          } catch (syncErr) {
-            console.warn('Could not sync user conversations from Firestore:', syncErr);
-          }
-        } catch (err) {
-          console.error('Failed to sync profile on auth state change:', err);
+    async function initAuth() {
+      try {
+        // 1. Process any pending Google Redirect result from accounts.google.com
+        const redirectProfile = await checkRedirectAuthResult();
+        if (redirectProfile && isMounted) {
+          setUser(redirectProfile);
+          localStorage.setItem('mrtech_user', JSON.stringify(redirectProfile));
+          setAuthLoading(false);
+          return;
         }
-      } else {
-        // If an authenticated session exists in localStorage (e.g. direct Google login), preserve it!
-        const saved = localStorage.getItem('mrtech_user');
-        if (saved) {
-          try {
-            const parsed = JSON.parse(saved);
-            if (parsed && (parsed.email || parsed.uid)) {
-              setUser(parsed);
-              setAuthLoading(false);
-              return;
-            }
-          } catch {}
-        }
-        setUser(null);
+      } catch (redirErr: any) {
+        console.warn('[Firebase Auth] Redirect result notice:', redirErr);
       }
-      setAuthLoading(false);
-    });
 
-    return () => unsubscribe();
+      // 2. Listen to standard Firebase Auth state
+      authUnsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+        if (!isMounted) return;
+
+        if (firebaseUser) {
+          try {
+            const profile = await syncUserProfile(firebaseUser);
+            if (isMounted) {
+              setUser(profile);
+              localStorage.setItem('mrtech_user', JSON.stringify(profile));
+            }
+
+            // Sync saved conversations from Firestore
+            try {
+              const remoteConvs = await fetchUserConversationsFromFirestore(profile.uid);
+              if (remoteConvs && remoteConvs.length > 0 && isMounted) {
+                setConversations((prev) => {
+                  const convMap = new Map<string, Conversation>();
+                  remoteConvs.forEach((c) => convMap.set(c.id, c));
+                  prev.forEach((c) => {
+                    const existing = convMap.get(c.id);
+                    if (!existing || new Date(c.updatedAt || 0).getTime() > new Date(existing.updatedAt || 0).getTime()) {
+                      convMap.set(c.id, c);
+                    }
+                  });
+                  return Array.from(convMap.values()).sort(
+                    (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime()
+                  );
+                });
+              }
+            } catch (syncErr) {
+              console.warn('Could not sync user conversations from Firestore:', syncErr);
+            }
+          } catch (err) {
+            console.error('Failed to sync profile on auth state change:', err);
+          }
+        } else {
+          if (isMounted) {
+            setUser(null);
+            localStorage.removeItem('mrtech_user');
+          }
+        }
+        if (isMounted) {
+          setAuthLoading(false);
+        }
+      });
+    }
+
+    initAuth();
+
+    return () => {
+      isMounted = false;
+      if (authUnsubscribe) authUnsubscribe();
+    };
   }, []);
 
   const handleLogout = async () => {

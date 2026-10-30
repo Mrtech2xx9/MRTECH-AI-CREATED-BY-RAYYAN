@@ -15,11 +15,11 @@ import {
 } from 'lucide-react';
 import {
   signInWithGoogle,
-  directGoogleSignIn,
   loginWithEmailPassword,
   registerWithEmailPassword,
   sendPasswordReset,
   formatAuthError,
+  GoogleSignInOptions,
 } from '../services/firebase';
 import { UserProfile } from '../types';
 import { MrTechLogo } from './MrTechLogo';
@@ -36,13 +36,11 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showEmailForm, setShowEmailForm] = useState(false);
-  const [showCustomGoogle, setShowCustomGoogle] = useState(false);
-  const [customGoogleEmail, setCustomGoogleEmail] = useState('');
-  const [customGoogleName, setCustomGoogleName] = useState('');
 
   const [isLoading, setIsLoading] = useState(false);
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [unauthorizedDomain, setUnauthorizedDomain] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   // Auto-trigger direct Google login if requested via URL
@@ -50,13 +48,14 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
     try {
       const params = new URLSearchParams(window.location.search);
       if (params.get('direct') === 'google' || params.get('login') === 'google') {
-        handleGoogleLogin();
+        handleGoogleLogin({ mode: 'auto' });
       }
     } catch {}
   }, []);
 
   const clearMessages = () => {
     setError(null);
+    setUnauthorizedDomain(null);
     setSuccessMessage(null);
   };
 
@@ -65,40 +64,26 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
     setMode(newMode);
   };
 
-  // Direct Google Login (requires email provided by user)
-  const handleDirectGoogleLogin = async (targetEmail: string, targetName?: string) => {
-    if (!targetEmail || !targetEmail.trim()) {
-      setError('Please enter your Google email address to sign in.');
-      return;
-    }
+  // Genuine Google OAuth via Firebase (Popup with automatic or manual Redirect support)
+  const handleGoogleLogin = async (options?: GoogleSignInOptions) => {
     setIsGoogleLoading(true);
     clearMessages();
     try {
-      const userProfile = await directGoogleSignIn(targetEmail.trim(), targetName?.trim());
-      onSuccess(userProfile);
-    } catch (err: any) {
-      console.error('Google login failed:', err);
-      setError(formatAuthError(err));
-    } finally {
-      setIsGoogleLoading(false);
-    }
-  };
-
-  // Google OAuth via Firebase
-  const handleGoogleLogin = async () => {
-    setIsGoogleLoading(true);
-    clearMessages();
-    try {
-      const userProfile = await signInWithGoogle();
-      onSuccess(userProfile);
+      const userProfile = await signInWithGoogle(options);
+      if (userProfile) {
+        onSuccess(userProfile);
+      }
+      // If userProfile is null, the page is redirecting to accounts.google.com
     } catch (err: any) {
       console.error('Google Sign-in failed:', err);
       if (err?.code === 'auth/popup-closed-by-user') {
-        setError('Sign-in cancelled. Please try again.');
+        setError('Google sign-in was cancelled. Please try again.');
+      } else if (err?.code === 'auth/unauthorized-domain') {
+        const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'mrtech2xx9.github.io';
+        setUnauthorizedDomain(currentHost);
+        setError(`Domain "${currentHost}" is not authorized in Firebase.`);
       } else {
-        // If popup was blocked or unauthorized domain in sandboxed environment, open the Google email input
-        setShowCustomGoogle(true);
-        setError('Google popup was blocked or restricted by browser. Please enter your Gmail below to continue.');
+        setError(formatAuthError(err));
       }
     } finally {
       setIsGoogleLoading(false);
@@ -250,7 +235,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
             <div className="space-y-3 mb-5">
               <button
                 type="button"
-                onClick={handleGoogleLogin}
+                onClick={() => handleGoogleLogin({ mode: 'auto' })}
                 disabled={isGoogleLoading || isLoading}
                 className="w-full relative group overflow-hidden py-3.5 px-5 rounded-2xl bg-white hover:bg-slate-50 text-slate-900 font-bold text-sm sm:text-base flex items-center justify-center gap-3.5 shadow-xl shadow-blue-500/10 hover:shadow-blue-500/25 transition-all duration-200 active:scale-[0.99] border-2 border-white cursor-pointer disabled:opacity-70 disabled:cursor-not-allowed"
                 title="Direct 1-Click Google Sign In"
@@ -282,50 +267,42 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess }) => {
                 </span>
               </button>
 
-              {/* Any Other Google Account Option (if popup is blocked) */}
-              <div className="text-center pt-1">
+              {/* Mobile / Android Chrome Redirect Option */}
+              <div className="text-center pt-0.5">
                 <button
                   type="button"
-                  onClick={() => setShowCustomGoogle(!showCustomGoogle)}
-                  className="text-xs text-blue-400 hover:text-blue-300 transition-colors inline-flex items-center gap-1 py-0.5 cursor-pointer"
+                  onClick={() => handleGoogleLogin({ mode: 'redirect' })}
+                  disabled={isGoogleLoading || isLoading}
+                  className="text-xs text-blue-400 hover:text-blue-300 transition-colors inline-flex items-center gap-1.5 py-1 px-2.5 rounded-lg hover:bg-blue-500/10 cursor-pointer disabled:opacity-50"
+                  title="Sign in via full page redirect - works on Android Chrome and without popup blockers"
                 >
-                  <span>{showCustomGoogle ? 'Close Google Account options' : 'Sign in with Google Email directly'}</span>
-                  <span className="text-[10px]">{showCustomGoogle ? '▲' : '▾'}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                  <span>Having popup trouble? Sign in via Direct Redirect</span>
                 </button>
-
-                {showCustomGoogle && (
-                  <div className="mt-2 p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-left space-y-2">
-                    <label className="block text-[11px] font-medium text-slate-300">
-                      Enter any Google Email address:
-                    </label>
-                    <div className="flex gap-2">
-                      <input
-                        type="email"
-                        value={customGoogleEmail}
-                        onChange={(e) => setCustomGoogleEmail(e.target.value)}
-                        placeholder="yourname@gmail.com"
-                        className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (customGoogleEmail.trim()) {
-                            handleDirectGoogleLogin(customGoogleEmail.trim(), customGoogleName.trim() || undefined);
-                          }
-                        }}
-                        disabled={!customGoogleEmail.trim() || isGoogleLoading}
-                        className="px-3 py-1.5 rounded-lg bg-white text-slate-900 text-xs font-bold hover:bg-slate-100 transition-all disabled:opacity-50 cursor-pointer shrink-0"
-                      >
-                        Sign In
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
+
+              {/* Authorized domain diagnostic helper */}
+              {unauthorizedDomain && (
+                <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs text-left space-y-1.5">
+                  <div className="font-semibold text-amber-300 flex items-center gap-1.5">
+                    <AlertCircle className="w-4 h-4 text-amber-400 shrink-0" />
+                    <span>Domain Authorization Needed</span>
+                  </div>
+                  <p className="text-[11.5px] leading-relaxed text-slate-300">
+                    To enable Google Sign-In on GitHub Pages, add your domain in Firebase Console:
+                  </p>
+                  <div className="p-2 rounded bg-black/60 border border-slate-700/80 font-mono text-[11px] text-cyan-300 break-all select-all">
+                    {unauthorizedDomain}
+                  </div>
+                  <p className="text-[10.5px] text-slate-400">
+                    Navigate to: <em>Firebase Console &gt; Authentication &gt; Settings &gt; Authorized domains &gt; Add domain</em>.
+                  </p>
+                </div>
+              )}
 
               <div className="flex items-center justify-center gap-1.5 text-center text-[11px] text-slate-400 font-medium pt-1">
                 <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                <span>1-Click Instant & Secure Access</span>
+                <span>Genuine Google OAuth Authentication</span>
               </div>
 
               {/* Collapsible Email/Password Option Toggle */}

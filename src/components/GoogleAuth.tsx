@@ -200,7 +200,9 @@ export const GoogleAuth: React.FC<GoogleAuthProps> = ({
     setIsDirectGoogleSigningIn(true);
     try {
       const userProfile = await signInWithGoogle();
-      onLogin(userProfile);
+      if (userProfile) {
+        onLogin(userProfile);
+      }
     } catch (err: any) {
       console.warn('Direct Google Sign In notice:', err);
       if (err?.code !== 'auth/popup-closed-by-user') {

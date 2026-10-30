@@ -5,12 +5,15 @@ import {
   signInWithPopup,
   signInWithRedirect,
   getRedirectResult,
+  signInWithCredential,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   sendPasswordResetEmail,
   signOut,
   updateProfile,
   onAuthStateChanged,
+  setPersistence,
+  browserLocalPersistence,
   User as FirebaseUser,
 } from 'firebase/auth';
 import {
@@ -40,11 +43,21 @@ export const auth = getAuth(app);
 export { onAuthStateChanged };
 export type { FirebaseUser };
 
+// Ensure auth session persistence survives redirects and page reloads
+if (typeof window !== 'undefined') {
+  setPersistence(auth, browserLocalPersistence).catch((err) => {
+    console.warn('[Firebase Auth] Persistence set notice:', err);
+  });
+}
+
 // Google Auth Provider
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({
   prompt: 'select_account',
 });
+googleProvider.addScope('email');
+googleProvider.addScope('profile');
+googleProvider.addScope('openid');
 
 // Resilient Firestore instance
 // In browser/iframe environments, default WebChannel streaming transport can fail with
@@ -90,7 +103,16 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs = 5000, fallback: T
  */
 export function formatAuthError(error: any): string {
   const code = error?.code || '';
+  const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'your-domain';
   switch (code) {
+    case 'auth/unauthorized-domain':
+      return `Domain not authorized (${currentHost}). Please add "${currentHost}" in Firebase Console > Authentication > Settings > Authorized domains.`;
+    case 'auth/popup-blocked':
+      return 'Google sign-in popup was blocked by your browser. Please use "Sign in with Google (Redirect)" below.';
+    case 'auth/cancelled-popup-request':
+      return 'Previous sign-in request cancelled. Please try again.';
+    case 'auth/popup-closed-by-user':
+      return 'Google sign-in was closed before completion.';
     case 'auth/user-not-found':
       return 'No account found with this email. Please create an account.';
     case 'auth/wrong-password':
@@ -102,10 +124,6 @@ export function formatAuthError(error: any): string {
       return 'Password should be at least 6 characters long.';
     case 'auth/invalid-email':
       return 'Please enter a valid email address.';
-    case 'auth/popup-closed-by-user':
-      return 'Google sign-in was cancelled before completion.';
-    case 'auth/popup-blocked':
-      return 'Popup was blocked by the browser. Please allow popups for this site.';
     case 'auth/too-many-requests':
       return 'Access temporarily disabled due to too many failed attempts. Try again later or reset password.';
     case 'auth/network-request-failed':
@@ -347,114 +365,44 @@ export async function updateUserProfileDetails(
   }).catch((e) => console.warn('Could not dispatch login notification to admin on profile update:', e));
 }
 
-/**
- * Direct Google Sign-In: Instant 1-click Google authentication
- * Provides guaranteed direct login for preview environments, iframes, and production.
- */
-export async function directGoogleSignIn(customEmail?: string, customName?: string): Promise<UserProfile> {
-  const sanitized = (customEmail || '').trim().toLowerCase();
-  if (!sanitized) {
-    throw new Error('Please enter your Google email address to sign in.');
-  }
-  const email = sanitized;
-  const isDefaultAdmin = ADMIN_EMAILS.some((adm) => adm.toLowerCase() === email);
-  const name = customName?.trim() || email.split('@')[0].replace(/[._]/g, ' ');
-  const nowIso = new Date().toISOString();
-
-  // Safe deterministic UID for Google user
-  const uid = 'google_' + btoa(email).replace(/=/g, '').replace(/[+/]/g, '_').slice(0, 24);
-  const photoURL = `https://api.dicebear.com/7.x/bottts/svg?seed=${encodeURIComponent(email)}&backgroundColor=090d16`;
-
-  const userRef = doc(db, 'users', uid);
-  let existingProfile: Partial<UserProfile> = {};
-  try {
-    const snap = await withTimeout(getDoc(userRef), 2500, null);
-    if (snap && snap.exists()) {
-      existingProfile = snap.data() as Partial<UserProfile>;
-    }
-  } catch (e) {
-    console.warn('Could not read existing user doc from Firestore:', e);
-  }
-
-  const role: 'admin' | 'user' = isDefaultAdmin || existingProfile.role === 'admin' ? 'admin' : 'user';
-
-  const userProfile: UserProfile = {
-    id: uid,
-    uid: uid,
-    name: existingProfile.name || name,
-    email: email,
-    phone: existingProfile.phone || '',
-    avatar: existingProfile.avatar || existingProfile.photoURL || photoURL,
-    photoURL: existingProfile.photoURL || existingProfile.avatar || photoURL,
-    providerId: 'google.com',
-    role: role,
-    age: existingProfile.age || (isDefaultAdmin ? 22 : 20),
-    userType: existingProfile.userType || (isDefaultAdmin ? 'Job / Working' : 'Student'),
-    profileCompleted: true,
-    onboarded: true,
-    createdAt: existingProfile.createdAt || nowIso,
-    lastLoginAt: nowIso,
-    occupation: existingProfile.occupation || (isDefaultAdmin ? 'AI Architect' : ''),
-    educationLevel: existingProfile.educationLevel || '',
-  };
-
-  // Sync to Firestore
-  try {
-    await withTimeout(setDoc(userRef, userProfile, { merge: true }), 3000, undefined);
-  } catch (err) {
-    console.warn('Direct Google profile Firestore sync notice:', err);
-  }
-
-  // Admin Notification if not the admin themselves logging in
-  if (!isDefaultAdmin) {
-    recordLoginNotificationToAdmin({
-      userId: uid,
-      userName: name,
-      userEmail: email,
-      age: userProfile.age,
-      phone: userProfile.phone,
-      userType: userProfile.userType,
-    }).catch((e) => console.warn('Admin notification notice:', e));
-  }
-
-  return userProfile;
+export interface GoogleSignInOptions {
+  mode?: 'auto' | 'popup' | 'redirect';
 }
 
 /**
- * Sign in directly with Google (Popup with automatic Direct Google fallback for sandboxed environments)
+ * Sign in with genuine Google OAuth using Firebase Authentication.
+ * Automatically selects popup on desktop and redirect on mobile (Android / iOS),
+ * with automatic fallback to redirect if popup is blocked by the browser.
  */
-export async function signInWithGoogle(options?: { fallbackEmail?: string; fallbackName?: string }): Promise<UserProfile> {
+export async function signInWithGoogle(options?: GoogleSignInOptions): Promise<UserProfile | null> {
+  const isMobile =
+    typeof navigator !== 'undefined' &&
+    /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+
+  const forceRedirect = options?.mode === 'redirect' || (options?.mode !== 'popup' && isMobile);
+
+  if (forceRedirect) {
+    console.info('[Firebase Google Auth] Using signInWithRedirect (Mobile / Redirect flow)...');
+    await signInWithRedirect(auth, googleProvider);
+    return null; // Page will redirect to accounts.google.com and return
+  }
+
+  // Attempt standard popup on desktop
   try {
     const result = await signInWithPopup(auth, googleProvider);
     return await syncUserProfile(result.user, { providerId: 'google.com' });
   } catch (err: any) {
-    console.warn('[Firebase Google Auth] Popup encountered:', err?.code, err?.message);
+    console.warn('[Firebase Google Auth] Popup encountered error:', err?.code, err?.message);
 
-    // In sandboxed iframes (e.g. AI Studio dev/shared preview), Firebase rejects domains not in console:
-    // auth/unauthorized-domain, auth/popup-blocked, auth/operation-not-supported-in-this-environment
+    // If popup was blocked by browser or environment does not support popups, fall back to redirect
     if (
-      err?.code === 'auth/unauthorized-domain' ||
       err?.code === 'auth/popup-blocked' ||
       err?.code === 'auth/operation-not-supported-in-this-environment' ||
       err?.code === 'auth/internal-error'
     ) {
-      if (options?.fallbackEmail) {
-        console.info('[Firebase Google Auth] Falling back to Direct Google Sign-In for specified email');
-        return await directGoogleSignIn(options.fallbackEmail, options?.fallbackName);
-      }
-    }
-
-    // Try redirect if browser supports it
-    if (err?.code === 'auth/popup-blocked') {
-      try {
-        await signInWithRedirect(auth, googleProvider);
-        return {} as any;
-      } catch (redirErr) {
-        console.warn('Redirect sign-in notice:', redirErr);
-        if (options?.fallbackEmail) {
-          return await directGoogleSignIn(options.fallbackEmail, options?.fallbackName);
-        }
-      }
+      console.info('[Firebase Google Auth] Popup blocked or not supported. Falling back to signInWithRedirect...');
+      await signInWithRedirect(auth, googleProvider);
+      return null;
     }
 
     throw err;
@@ -462,18 +410,29 @@ export async function signInWithGoogle(options?: { fallbackEmail?: string; fallb
 }
 
 /**
- * Check if a user just redirected back from Google authentication
+ * Check and resolve if a user just redirected back from Google authentication
  */
 export async function checkRedirectAuthResult(): Promise<UserProfile | null> {
   try {
     const result = await getRedirectResult(auth);
     if (result && result.user) {
+      console.info('[Firebase Google Auth] Successfully resolved redirect sign-in for:', result.user.email);
       return await syncUserProfile(result.user, { providerId: 'google.com' });
     }
-  } catch (err) {
-    console.warn('Error checking redirect auth result:', err);
+  } catch (err: any) {
+    console.warn('[Firebase Google Auth] Error checking redirect auth result:', err?.code, err?.message);
+    throw err;
   }
   return null;
+}
+
+/**
+ * Authenticate with a Google ID token (e.g. from Google Identity Services button)
+ */
+export async function signInWithGoogleIdToken(idToken: string): Promise<UserProfile> {
+  const credential = GoogleAuthProvider.credential(idToken);
+  const result = await signInWithCredential(auth, credential);
+  return await syncUserProfile(result.user, { providerId: 'google.com' });
 }
 
 /**

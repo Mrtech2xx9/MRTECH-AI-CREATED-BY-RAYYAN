@@ -58,13 +58,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setMode(newMode);
   };
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (forceRedirect = false) => {
     setIsLoading(true);
     setError(null);
     try {
-      const userProfile = await signInWithGoogle();
-      onSuccess(userProfile);
-      onClose();
+      const userProfile = await signInWithGoogle(forceRedirect ? { mode: 'redirect' } : undefined);
+      if (userProfile) {
+        onSuccess(userProfile);
+        onClose();
+      }
     } catch (err: any) {
       console.error('Google Sign-in error:', err);
       setError(formatAuthError(err));
@@ -206,6 +208,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </svg>
               <span>Continue with Google</span>
             </button>
+
+            <div className="text-center -mt-2 mb-1">
+              <button
+                type="button"
+                onClick={() => handleGoogleSignIn(true)}
+                disabled={isLoading}
+                className="text-xs text-blue-400 hover:text-blue-300 transition-colors inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                title="Direct page redirect without popups (recommended for mobile/Android Chrome)"
+              >
+                <span>Popup blocked? Sign in via Direct Redirect</span>
+              </button>
+            </div>
 
             <div className="relative flex items-center justify-center my-1">
               <div className="border-t border-slate-800 w-full" />
