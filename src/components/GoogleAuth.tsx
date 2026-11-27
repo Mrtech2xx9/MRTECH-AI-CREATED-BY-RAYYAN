@@ -34,7 +34,7 @@ export const GoogleAuth: React.FC<GoogleAuthProps> = ({
   const [showProfileMenu, setShowProfileMenu] = useState(false);
   const [copiedUid, setCopiedUid] = useState(false);
 
-  // Sync Firebase Auth state on mount & state changes
+  // Sync Firebase Auth state only if a real Firebase user logs in; do not wipe visitor details profiles
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser) {
@@ -43,11 +43,6 @@ export const GoogleAuth: React.FC<GoogleAuthProps> = ({
           onLogin(profile);
         } catch (err) {
           console.error('Failed to sync user profile from auth state change:', err);
-        }
-      } else {
-        // If Firebase says logged out and we have a user in state, trigger logout
-        if (user) {
-          onLogout();
         }
       }
     });
@@ -126,7 +121,7 @@ export const GoogleAuth: React.FC<GoogleAuthProps> = ({
                 <div className="text-xs text-slate-400 font-mono truncate">{user.email}</div>
                 <div className="flex items-center gap-1.5 mt-1">
                   <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-slate-800 text-slate-300 font-mono">
-                    {isGoogle ? 'Google Account' : 'Email & Password'}
+                    {isGoogle ? 'Google Account' : user.providerId === 'visitor' ? 'Visitor Profile' : 'Email & Password'}
                   </span>
                   {user.role === 'admin' && (
                     <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-blue-500/20 text-blue-300 font-mono border border-blue-500/30">

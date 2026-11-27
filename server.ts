@@ -216,6 +216,37 @@ function saveReviews(reviews: any[]) {
   }
 }
 
+// Storage for visitor details
+const VISITORS_FILE = path.join(process.cwd(), 'data_visitors.json');
+function loadVisitors(): any[] {
+  try {
+    if (fs.existsSync(VISITORS_FILE)) {
+      const data = fs.readFileSync(VISITORS_FILE, 'utf-8');
+      return JSON.parse(data);
+    }
+  } catch (err) {
+    console.error('Error reading visitors file:', err);
+  }
+  return [];
+}
+
+function saveVisitors(visitors: any[]) {
+  try {
+    fs.writeFileSync(VISITORS_FILE, JSON.stringify(visitors, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Error saving visitors:', err);
+  }
+}
+
+function escapeHtml(val: unknown): string {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // ==================================================
 // MRTECH AI — ULTRA-FAST SMART RESPONSE ENGINE & CACHE
 // ==================================================
@@ -2586,6 +2617,83 @@ app.delete('/api/admin/reviews/:id', (req, res) => {
     res.json({ success: true });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to delete review' });
+  }
+});
+
+// 8b. Visitor Details Intake & Gmail Notification API
+app.post('/api/visitor-details', async (req, res) => {
+  try {
+    const { name, email, phone, age, userType, message, submittedAt, pageUrl, device } = req.body || {};
+    if (!name || !email) {
+      return res.status(400).json({ success: false, error: 'Name and email are required.' });
+    }
+
+    const entry = {
+      id: `vis_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+      name: String(name).trim(),
+      email: String(email).trim(),
+      phone: String(phone || '').trim(),
+      age: Number(age) || null,
+      userType: String(userType || 'Other').trim(),
+      message: String(message || '').trim(),
+      pageUrl: String(pageUrl || '').trim(),
+      device: String(device || '').trim(),
+      submittedAt: submittedAt || new Date().toISOString(),
+    };
+
+    const visitors = loadVisitors();
+    visitors.unshift(entry);
+    saveVisitors(visitors.slice(0, 1000));
+
+    const ownerEmail = (process.env.FEEDBACK_NOT || 'rayyankolliyath@gmail.com').trim();
+    const resendKey = (process.env.RESEND_API_KEY || '').trim();
+
+    if (resendKey) {
+      try {
+        const recipients = Array.from(new Set([ownerEmail, 'rayyankolliyath@gmail.com']));
+        await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${resendKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: 'MR TECH AI <onboarding@resend.dev>',
+            to: recipients,
+            subject: `MR TECH AI - New Visitor Details: ${entry.name}`,
+            html: `
+              <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; background: #ffffff; color: #0f172a; border: 1px solid #e2e8f0; border-radius: 12px;">
+                <h2 style="color: #0284c7; margin: 0 0 12px 0;">MR TECH AI • New Visitor Details</h2>
+                <table style="width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.6;">
+                  <tr><td style="padding: 8px 0; color: #64748b; width: 140px;"><strong>Name:</strong></td><td>${escapeHtml(entry.name)}</td></tr>
+                  <tr><td style="padding: 8px 0; color: #64748b;"><strong>Gmail:</strong></td><td>${escapeHtml(entry.email)}</td></tr>
+                  <tr><td style="padding: 8px 0; color: #64748b;"><strong>Phone:</strong></td><td>${escapeHtml(entry.phone || 'N/A')}</td></tr>
+                  <tr><td style="padding: 8px 0; color: #64748b;"><strong>Age:</strong></td><td>${escapeHtml(entry.age ?? 'N/A')}</td></tr>
+                  <tr><td style="padding: 8px 0; color: #64748b;"><strong>Category:</strong></td><td>${escapeHtml(entry.userType)}</td></tr>
+                  <tr><td style="padding: 8px 0; color: #64748b;"><strong>Message:</strong></td><td>${escapeHtml(entry.message || 'None')}</td></tr>
+                  <tr><td style="padding: 8px 0; color: #64748b;"><strong>Submitted At:</strong></td><td>${escapeHtml(entry.submittedAt)}</td></tr>
+                </table>
+              </div>
+            `,
+          }),
+        });
+      } catch (emailErr) {
+        console.warn('[MR TECH AI VISITOR EMAIL NOTICE]:', emailErr);
+      }
+    }
+
+    return res.json({ success: true, visitor: entry });
+  } catch (err: any) {
+    console.error('[MR TECH AI VISITOR EXCEPTION]:', err?.message || err);
+    return res.status(500).json({ success: false, error: 'Could not save visitor details.' });
+  }
+});
+
+app.get('/api/admin/visitors', (req, res) => {
+  try {
+    res.json({ visitors: loadVisitors() });
+  } catch {
+    res.status(500).json({ error: 'Failed to load visitors' });
   }
 });
 

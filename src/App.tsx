@@ -28,7 +28,7 @@ import { ChatHistoryView } from './components/ChatHistoryView';
 import { OnboardingModal } from './components/OnboardingModal';
 import { ReviewModal } from './components/ReviewModal';
 import { PromptLibraryModal } from './components/PromptLibraryModal';
-import { LoginPage } from './components/LoginPage';
+import { VisitorDetailsPage } from './components/VisitorDetailsPage';
 import {
   auth,
   onAuthStateChanged,
@@ -140,14 +140,26 @@ export const App: React.FC = () => {
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [showOnboarding, setShowOnboarding] = useState(false);
 
-  // Synchronize Firebase Auth state on initialization and handle redirect result
+  // Synchronize Firebase Auth state on initialization only when a Firebase session exists;
+  // preserve visitor details profile stored in localStorage without forcing login.
   useEffect(() => {
     let isMounted = true;
     let authUnsubscribe: (() => void) | undefined;
 
     async function initAuth() {
+      // If a visitor already submitted their details, unlock workspace immediately
+      const savedRaw = localStorage.getItem('mrtech_user');
+      if (savedRaw) {
+        try {
+          const parsed = JSON.parse(savedRaw);
+          if (parsed && parsed.providerId === 'visitor' && (parsed.email || parsed.name)) {
+            if (isMounted) setAuthLoading(false);
+            return;
+          }
+        } catch {}
+      }
+
       try {
-        // 1. Process any pending Google Redirect result from accounts.google.com
         const redirectProfile = await checkRedirectAuthResult();
         if (redirectProfile && isMounted) {
           setUser(redirectProfile);
@@ -159,7 +171,6 @@ export const App: React.FC = () => {
         console.warn('[Firebase Auth] Redirect result notice:', redirErr);
       }
 
-      // 2. Listen to standard Firebase Auth state
       authUnsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
         if (!isMounted) return;
 
@@ -171,7 +182,6 @@ export const App: React.FC = () => {
               localStorage.setItem('mrtech_user', JSON.stringify(profile));
             }
 
-            // Sync saved conversations from Firestore
             try {
               const remoteConvs = await fetchUserConversationsFromFirestore(profile.uid);
               if (remoteConvs && remoteConvs.length > 0 && isMounted) {
@@ -194,11 +204,6 @@ export const App: React.FC = () => {
             }
           } catch (err) {
             console.error('Failed to sync profile on auth state change:', err);
-          }
-        } else {
-          if (isMounted) {
-            setUser(null);
-            localStorage.removeItem('mrtech_user');
           }
         }
         if (isMounted) {
@@ -521,7 +526,7 @@ export const App: React.FC = () => {
 
   const handleUpdateConversation = (updated: Conversation) => {
     setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
-    if (user?.id) {
+    if (user?.id && user?.providerId !== 'visitor') {
       saveConversationToFirestore(user.id, updated);
     }
   };
@@ -532,7 +537,7 @@ export const App: React.FC = () => {
         c.id === id ? { ...c, title: newTitle, updatedAt: new Date().toISOString() } : c
       );
       const target = updatedList.find((c) => c.id === id);
-      if (target && user?.id) {
+      if (target && user?.id && user?.providerId !== 'visitor') {
         saveConversationToFirestore(user.id, target);
       }
       return updatedList;
@@ -547,7 +552,7 @@ export const App: React.FC = () => {
       }
       return remaining;
     });
-    if (user?.id) {
+    if (user?.id && user?.providerId !== 'visitor') {
       deleteConversationFromFirestore(id);
     }
   };
@@ -556,7 +561,7 @@ export const App: React.FC = () => {
     setConversations((prev) => {
       const updated = prev.map((c) => (c.id === id ? { ...c, pinned: !c.pinned } : c));
       const target = updated.find((c) => c.id === id);
-      if (target && user?.id) {
+      if (target && user?.id && user?.providerId !== 'visitor') {
         saveConversationToFirestore(user.id, target);
       }
       return updated;
@@ -567,7 +572,7 @@ export const App: React.FC = () => {
     setConversations((prev) => {
       const updated = prev.map((c) => (c.id === id ? { ...c, archived: !c.archived } : c));
       const target = updated.find((c) => c.id === id);
-      if (target && user?.id) {
+      if (target && user?.id && user?.providerId !== 'visitor') {
         saveConversationToFirestore(user.id, target);
       }
       return updated;
@@ -724,19 +729,15 @@ export const App: React.FC = () => {
     );
   }
 
-  // 2. Strict Authentication Gate:
-  // If the visitor is NOT logged in and not in embed mode, show ONLY the Login / Sign Up page!
-  // Protected content (homepage, products, chat, reviews, dashboard) is completely blocked before login.
+  // 2. Visitor Details Intake Gate:
+  // If the visitor has not submitted their details yet (and not in embed mode), show VisitorDetailsPage.
   if (!user && !isEmbedMode) {
     return (
-      <LoginPage
-        onSuccess={(authenticatedUser) => {
-          setUser(authenticatedUser);
-          localStorage.setItem('mrtech_user', JSON.stringify(authenticatedUser));
+      <VisitorDetailsPage
+        onSuccess={(visitorProfile) => {
+          setUser(visitorProfile);
+          localStorage.setItem('mrtech_user', JSON.stringify(visitorProfile));
           setActiveSection('chat');
-          if (!authenticatedUser.onboarded) {
-            setShowOnboarding(true);
-          }
         }}
       />
     );
