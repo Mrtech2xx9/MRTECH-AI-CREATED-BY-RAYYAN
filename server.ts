@@ -40,23 +40,158 @@ app.get('/widget.js', (req, res) => {
   return res.status(404).send('// Widget not found');
 });
 
-// Primary API key selection with dual-key fallback
-const USER_NEW_API_KEY = 'AQ.Ab8RN6LqxQb7ZUgDXYFu6x7feEAlegGlUrr5bA5zDJDwGr91pw';
+// API key pool configuration (loaded exclusively from environment variables, never hardcoded)
+const genAIClientCache = new Map<string, GoogleGenAI>();
+const keyModelCooldowns = new Map<string, number>();
+let apiKeyCursor = 0;
 
-// Helper to get GoogleGenAI client with standard telemetry
-function getGenAI(customKey?: string): GoogleGenAI {
-  const apiKey = customKey || process.env.GEMINI_API_KEY || USER_NEW_API_KEY;
-  if (!apiKey) {
-    throw new Error('API key is not set. Please configure it in Google AI Studio Secrets.');
+function isValidConfiguredKey(val?: string): val is string {
+  if (!val) return false;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed === 'MY_GEMINI_API_KEY' || trimmed === '""' || trimmed === "''") {
+    return false;
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  return trimmed.length >= 10;
+}
+
+/**
+ * Collects all configured API keys from environment variables:
+ * Supports GEMINI_API_KEY, GEMINI_API_KEYS (comma/newline separated),
+ * GEMINI_API_KEY_1..20, and API_KEY_1..20.
+ */
+function getApiKeyPool(customKey?: string): string[] {
+  const candidates: string[] = [];
+
+  if (isValidConfiguredKey(customKey)) candidates.push(customKey.trim());
+  if (isValidConfiguredKey(process.env.GEMINI_API_KEY)) candidates.push(process.env.GEMINI_API_KEY!.trim());
+
+  const listEnv = process.env.GEMINI_API_KEYS || process.env.API_KEYS || '';
+  if (listEnv) {
+    for (const part of listEnv.split(/[\s,;]+/)) {
+      if (isValidConfiguredKey(part)) candidates.push(part.trim());
+    }
+  }
+
+  for (let i = 1; i <= 20; i++) {
+    const k1 = process.env[`GEMINI_API_KEY_${i}`];
+    if (isValidConfiguredKey(k1)) candidates.push(k1.trim());
+    const k2 = process.env[`API_KEY_${i}`];
+    if (isValidConfiguredKey(k2)) candidates.push(k2.trim());
+  }
+
+  // Deduplicate while preserving priority order
+  const uniqueKeys = Array.from(new Set(candidates));
+  if (uniqueKeys.length === 0) {
+    throw new Error('No valid AI API key configured in environment.');
+  }
+  return uniqueKeys;
+}
+
+function getGenAIClientForKey(apiKey: string): GoogleGenAI {
+  let client = genAIClientCache.get(apiKey);
+  if (!client) {
+    client = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+    genAIClientCache.set(apiKey, client);
+  }
+  return client;
+}
+
+// Legacy helper kept for compatibility
+function getGenAI(customKey?: string): GoogleGenAI {
+  const pool = getApiKeyPool(customKey);
+  return getGenAIClientForKey(pool[0]);
+}
+
+type FailoverErrorKind = 'quota' | 'busy' | 'not_found' | 'invalid_key' | 'other';
+
+function classifyFailoverError(err: any): FailoverErrorKind {
+  const status = err?.status || err?.code;
+  const msg = String(err?.message || err || '').toLowerCase();
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('api key not valid') ||
+    msg.includes('permission_denied') ||
+    msg.includes('unauthenticated')
+  ) {
+    return 'invalid_key';
+  }
+  if (
+    status === 429 ||
+    msg.includes('429') ||
+    msg.includes('quota') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('rate limit') ||
+    msg.includes('too many requests')
+  ) {
+    return 'quota';
+  }
+  if (
+    status === 404 ||
+    msg.includes('404') ||
+    msg.includes('not found') ||
+    msg.includes('is not supported')
+  ) {
+    return 'not_found';
+  }
+  if (
+    status === 503 ||
+    status === 502 ||
+    status === 504 ||
+    msg.includes('503') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('unavailable') ||
+    msg.includes('timeout') ||
+    msg.includes('econnreset') ||
+    msg.includes('fetch failed')
+  ) {
+    return 'busy';
+  }
+  return 'other';
+}
+
+function getCooldownUntil(keyIdx: number, model: string): number {
+  const globalUntil = keyModelCooldowns.get(`${keyIdx}:__ALL__`) || 0;
+  const modelUntil = keyModelCooldowns.get(`${keyIdx}:${model}`) || 0;
+  return Math.max(globalUntil, modelUntil);
+}
+
+function markCooldown(keyIdx: number, model: string, kind: FailoverErrorKind, poolLen: number) {
+  const now = Date.now();
+  if (kind === 'invalid_key') {
+    keyModelCooldowns.set(`${keyIdx}:__ALL__`, now + 60 * 60 * 1000);
+    if (poolLen > 1) apiKeyCursor = (keyIdx + 1) % poolLen;
+  } else if (kind === 'quota') {
+    keyModelCooldowns.set(`${keyIdx}:${model}`, now + 45 * 1000);
+    if (poolLen > 1) apiKeyCursor = (keyIdx + 1) % poolLen;
+  } else if (kind === 'not_found') {
+    keyModelCooldowns.set(`${keyIdx}:${model}`, now + 30 * 60 * 1000);
+  } else if (kind === 'busy') {
+    keyModelCooldowns.set(`${keyIdx}:${model}`, now + 12 * 1000);
+  } else {
+    keyModelCooldowns.set(`${keyIdx}:${model}`, now + 4 * 1000);
+  }
+}
+
+function getRotatedKeyIndices(poolLen: number): number[] {
+  if (poolLen <= 1) return [0];
+  const start = apiKeyCursor % poolLen;
+  apiKeyCursor = (apiKeyCursor + 1) % poolLen;
+  const indices: number[] = [];
+  for (let i = 0; i < poolLen; i++) {
+    indices.push((start + i) % poolLen);
+  }
+  return indices;
 }
 
 // Storage for reviews
@@ -1045,193 +1180,273 @@ export function formatEngineDisplay(rawModel?: string): string {
   return 'AI 1 (Ultra Fast & Instant)';
 }
 
-// Supported Chat Models (official high-speed models prioritized)
+// Supported Chat Models (official high-speed models prioritized in failover order)
 export const SUPPORTED_GEMINI_CHAT_MODELS = [
   'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
-  'gemini-3.1-pro-preview',
+  'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
+  'gemini-3.1-pro-preview',
+  'gemini-3.8-flash',
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-4-argon',
 ] as const;
 
 // Configurable Gemini Image Generation Model
 export const GEMINI_IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image';
 
-// High-speed native streaming generator with automatic pool fallback for 503 high demand or quota limits
+function buildModelAttemptOrder(requestedModel: string): string[] {
+  return [
+    requestedModel,
+    ...SUPPORTED_GEMINI_CHAT_MODELS.filter((m) => m !== requestedModel),
+  ];
+}
+
+// High-speed native streaming generator with automatic Multi-API-Key & Multi-Model failover
 async function streamContentWithFallback(
-  ai: GoogleGenAI,
+  _primaryAi: GoogleGenAI | null,
   requestedModel: string,
   contents: any,
   config: any,
   onChunk: (data: { text: string; groundingMetadata?: any; model: string }) => void,
   isCancelled: () => boolean,
 ): Promise<{ modelUsed: string; fallbackOccurred: boolean }> {
-  // Pool of high-speed models in order of priority (sub-second responsive models first)
-  const reliablePool = [
-    'gemini-3.5-flash-lite',
-    'gemini-3.8-flash',
-    'gemini-3.1-flash-lite',
-  ];
-  const modelsToTry: string[] = [
-    requestedModel,
-    ...reliablePool.filter((m) => m !== requestedModel),
-  ];
+  const apiPool = getApiKeyPool();
+  const modelsToTry = buildModelAttemptOrder(requestedModel);
+  const rotatedKeyIndices = getRotatedKeyIndices(apiPool.length);
 
   let lastError: any = null;
 
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const currentModel = modelsToTry[i];
-    const isFallback = currentModel !== requestedModel;
-    const modelConfig = { ...config };
-
-    // Universal thinking compatibility: Ensure models like gemini-3.8-flash don't fail on MINIMAL
-    if (modelConfig.thinkingConfig?.thinkingLevel === ThinkingLevel.MINIMAL) {
-      if (currentModel.includes('3.8') || currentModel.includes('pro')) {
-        modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-      }
+  // Pass 0: Try all healthy (non-cooled-down) Key x Model combinations
+  // Pass 1: If all pairs were in cooldown, wait briefly and retry non-invalid/non-404 pairs
+  for (let pass = 0; pass < 2; pass++) {
+    if (pass > 0) {
+      await new Promise((r) => setTimeout(r, 700));
     }
 
-    try {
-      if (isFallback) {
-        console.log(`[AI Engine] Auto-switching to high-speed engine: ${currentModel}...`);
-      }
+    for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+      const currentModel = modelsToTry[mIdx];
+      const isModelFallback = currentModel !== requestedModel;
 
-      const stream = await ai.models.generateContentStream({
-        model: currentModel,
-        contents,
-        config: modelConfig,
-      });
-
-      for await (const chunk of stream) {
+      for (let kPos = 0; kPos < rotatedKeyIndices.length; kPos++) {
         if (isCancelled()) {
-          console.log('[AI Engine] Stream cancelled by client.');
-          return { modelUsed: currentModel, fallbackOccurred: isFallback };
+          return { modelUsed: currentModel, fallbackOccurred: isModelFallback };
         }
-        const text = chunk.text || '';
-        const candidate = chunk.candidates?.[0];
-        const groundingMetadata = candidate?.groundingMetadata;
-        onChunk({ text: cleanOutputText(text), groundingMetadata, model: currentModel });
-      }
 
-      return { modelUsed: currentModel, fallbackOccurred: isFallback };
-    } catch (err: any) {
-      lastError = err;
-      console.warn(`[AI Engine] Engine ${currentModel} stream failed: ${err?.message?.slice(0, 80)}. Retrying next engine...`);
+        const keyIdx = rotatedKeyIndices[kPos];
+        const cooldownUntil = getCooldownUntil(keyIdx, currentModel);
+        const now = Date.now();
 
-      // If error is 429 quota exhaustion on tools (e.g. googleSearch quota reached), retry instantly without tools
-      if (modelConfig?.tools && (err?.status === 429 || String(err?.message || '').includes('429') || String(err?.message || '').includes('quota') || String(err?.message || '').includes('RESOURCE_EXHAUSTED'))) {
+        // In pass 0, skip any (key, model) currently in cooldown
+        if (pass === 0 && cooldownUntil > now) {
+          continue;
+        }
+        // In pass 1, still never retry permanently invalid keys or unsupported (404) models
+        if (pass > 0 && cooldownUntil - now > 2 * 60 * 1000) {
+          continue;
+        }
+
+        const client = getGenAIClientForKey(apiPool[keyIdx]);
+        const isFallback = isModelFallback || kPos > 0;
+        const modelConfig = { ...config };
+
+        // Universal thinking compatibility
+        if (modelConfig.thinkingConfig?.thinkingLevel === ThinkingLevel.MINIMAL) {
+          if (currentModel.includes('3.8') || currentModel.includes('pro') || currentModel.includes('4-')) {
+            modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+          }
+        }
+
+        let emittedAnyChunk = false;
+
         try {
-          const configNoTools = { ...modelConfig };
-          delete configNoTools.tools;
-          const retryStream = await ai.models.generateContentStream({
+          if (isFallback) {
+            console.log(`[AI Engine Failover] Switching to engine=${currentModel} (API slot #${keyIdx + 1}/${apiPool.length})...`);
+          }
+
+          const stream = await client.models.generateContentStream({
             model: currentModel,
             contents,
-            config: configNoTools,
+            config: modelConfig,
           });
-          for await (const chunk of retryStream) {
-            if (isCancelled()) return { modelUsed: currentModel, fallbackOccurred: isFallback };
+
+          for await (const chunk of stream) {
+            if (isCancelled()) {
+              console.log('[AI Engine] Stream cancelled by client.');
+              return { modelUsed: currentModel, fallbackOccurred: isFallback };
+            }
             const text = chunk.text || '';
             const candidate = chunk.candidates?.[0];
             const groundingMetadata = candidate?.groundingMetadata;
+            if (text || groundingMetadata) {
+              emittedAnyChunk = true;
+            }
             onChunk({ text: cleanOutputText(text), groundingMetadata, model: currentModel });
           }
+
           return { modelUsed: currentModel, fallbackOccurred: isFallback };
-        } catch (innerErr) {
-          lastError = innerErr;
+        } catch (err: any) {
+          lastError = err;
+          if (emittedAnyChunk) {
+            // Stream already sent partial content to the client; stop cleanly rather than duplicating
+            console.warn(`[AI Engine] Stream interrupted mid-response on ${currentModel} (slot #${keyIdx + 1}): ${err?.message?.slice(0, 80)}`);
+            return { modelUsed: currentModel, fallbackOccurred: isFallback };
+          }
+
+          const kind = classifyFailoverError(err);
+          console.info(
+            `[AI Engine Failover] Switching from ${currentModel} (slot #${keyIdx + 1}, reason=${kind}). Trying next engine...`
+          );
+
+          // If quota hit while googleSearch tools are enabled and no other keys remain for this model, try without tools
+          if (modelConfig?.tools && kind === 'quota' && kPos === rotatedKeyIndices.length - 1) {
+            try {
+              const configNoTools = { ...modelConfig };
+              delete configNoTools.tools;
+              const retryStream = await client.models.generateContentStream({
+                model: currentModel,
+                contents,
+                config: configNoTools,
+              });
+              for await (const chunk of retryStream) {
+                if (isCancelled()) return { modelUsed: currentModel, fallbackOccurred: isFallback };
+                const text = chunk.text || '';
+                const candidate = chunk.candidates?.[0];
+                const groundingMetadata = candidate?.groundingMetadata;
+                onChunk({ text: cleanOutputText(text), groundingMetadata, model: currentModel });
+              }
+              return { modelUsed: currentModel, fallbackOccurred: isFallback };
+            } catch (innerErr: any) {
+              lastError = innerErr;
+            }
+          }
+
+          markCooldown(keyIdx, currentModel, kind, apiPool.length);
         }
       }
     }
   }
 
-  throw lastError;
+  throw lastError || new Error('All AI engines and API keys are temporarily busy.');
 }
 
-// Non-streaming generation with automatic instant model fallback
+// Non-streaming generation with automatic Multi-API-Key & Multi-Model failover
 async function generateContentWithFallback(
-  ai: GoogleGenAI,
+  _primaryAi: GoogleGenAI | null,
   requestedModel: string,
   contents: any,
   config: any,
 ) {
-  const reliablePool = [
-    'gemini-3.8-flash',
-    'gemini-3.5-flash-lite',
-    'gemini-3.1-flash-lite',
-    'gemini-3.1-pro-preview',
-  ];
-  const modelsToTry: string[] = [
-    requestedModel,
-    ...reliablePool.filter((m) => m !== requestedModel),
-  ];
+  const apiPool = getApiKeyPool();
+  const modelsToTry = buildModelAttemptOrder(requestedModel);
+  const rotatedKeyIndices = getRotatedKeyIndices(apiPool.length);
 
   let lastError: any = null;
 
   for (let pass = 0; pass < 2; pass++) {
     if (pass > 0) {
-      await new Promise((r) => setTimeout(r, 1000));
+      await new Promise((r) => setTimeout(r, 700));
     }
 
-    for (let i = 0; i < modelsToTry.length; i++) {
-      const currentModel = modelsToTry[i];
-      const isFallback = currentModel !== requestedModel;
-      try {
-        if (isFallback) {
-          console.log(`[AI Engine Content] Auto-switching to high-speed engine: ${currentModel}...`);
+    for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
+      const currentModel = modelsToTry[mIdx];
+      const isModelFallback = currentModel !== requestedModel;
+
+      for (let kPos = 0; kPos < rotatedKeyIndices.length; kPos++) {
+        const keyIdx = rotatedKeyIndices[kPos];
+        const cooldownUntil = getCooldownUntil(keyIdx, currentModel);
+        const now = Date.now();
+
+        if (pass === 0 && cooldownUntil > now) {
+          continue;
         }
-        const response = await ai.models.generateContent({
-          model: currentModel,
-          contents,
-          config,
-        });
-        return {
-          response,
-          modelUsed: currentModel,
-          fallbackOccurred: isFallback,
-          fallbackFrom: requestedModel,
-          fallbackTo: currentModel,
-        };
-      } catch (err: any) {
-        lastError = err;
-        if ((err?.status === 429 || String(err?.message || '').includes('429')) && config?.tools) {
-          console.info(`[AI Engine Content] Search tool quota limit reached. Falling back to built-in knowledge for ${currentModel}...`);
-          const configWithoutTools = { ...config };
-          delete configWithoutTools.tools;
-          try {
-            const retryRes = await ai.models.generateContent({
-              model: currentModel,
-              contents,
-              config: configWithoutTools,
-            });
-            return {
-              response: retryRes,
-              modelUsed: currentModel,
-              fallbackOccurred: isFallback,
-              fallbackFrom: requestedModel,
-              fallbackTo: currentModel,
-            };
-          } catch (innerErr) {
-            lastError = innerErr;
+        if (pass > 0 && cooldownUntil - now > 2 * 60 * 1000) {
+          continue;
+        }
+
+        const client = getGenAIClientForKey(apiPool[keyIdx]);
+        const isFallback = isModelFallback || kPos > 0;
+        const modelConfig = { ...config };
+
+        if (modelConfig?.thinkingConfig?.thinkingLevel === ThinkingLevel.MINIMAL) {
+          if (currentModel.includes('3.8') || currentModel.includes('pro') || currentModel.includes('4-')) {
+            modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
           }
         }
-        console.info(
-          `[AI Engine Content] Routing request: ${currentModel} busy (${err?.status || '503'}). Trying next engine...`
-        );
+
+        try {
+          if (isFallback) {
+            console.log(`[AI Engine Content Failover] Switching to engine=${currentModel} (API slot #${keyIdx + 1}/${apiPool.length})...`);
+          }
+          const response = await client.models.generateContent({
+            model: currentModel,
+            contents,
+            config: modelConfig,
+          });
+          return {
+            response,
+            modelUsed: currentModel,
+            fallbackOccurred: isFallback,
+            fallbackFrom: requestedModel,
+            fallbackTo: currentModel,
+          };
+        } catch (err: any) {
+          lastError = err;
+          const kind = classifyFailoverError(err);
+
+          if (modelConfig?.tools && kind === 'quota' && kPos === rotatedKeyIndices.length - 1) {
+            console.info(`[AI Engine Content] Search tool quota limit reached. Falling back to built-in knowledge for ${currentModel}...`);
+            const configWithoutTools = { ...modelConfig };
+            delete configWithoutTools.tools;
+            try {
+              const retryRes = await client.models.generateContent({
+                model: currentModel,
+                contents,
+                config: configWithoutTools,
+              });
+              return {
+                response: retryRes,
+                modelUsed: currentModel,
+                fallbackOccurred: isFallback,
+                fallbackFrom: requestedModel,
+                fallbackTo: currentModel,
+              };
+            } catch (innerErr: any) {
+              lastError = innerErr;
+            }
+          }
+
+          markCooldown(keyIdx, currentModel, kind, apiPool.length);
+          console.info(
+            `[AI Engine Content Failover] ${currentModel} on API slot #${keyIdx + 1} unavailable (${kind}). Switching to next engine/API...`
+          );
+        }
       }
     }
   }
 
-  throw lastError;
+  throw lastError || new Error('All AI engines and API keys are temporarily busy.');
 }
 
 // API Routes
 
 // 1. Health & Status
 app.get('/api/status', (req, res) => {
-  const hasKey = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+  let poolSize = 0;
+  try {
+    poolSize = getApiKeyPool().length;
+  } catch {
+    poolSize = 0;
+  }
+  const hasKey = poolSize > 0;
   res.json({
     brand: 'MR TECH AI',
     creator: 'RAYYAN',
     engine: 'MR TECH AI 1 Engine',
     engineConfigured: hasKey,
+    apiPoolSize: poolSize,
+    modelPoolSize: SUPPORTED_GEMINI_CHAT_MODELS.length,
+    failoverMode: 'auto-multi-key-multi-model',
     status: hasKey ? 'operational' : 'missing_api_key',
     version: '2.0.0',
     timestamp: new Date().toISOString(),
@@ -1431,19 +1646,19 @@ app.post('/api/chat', async (req, res) => {
     }
 
     // Model selection priority:
-    // Default to gemini-3.5-flash-lite for instant sub-second response without 503 spikes
-    let model = 'gemini-3.5-flash-lite';
-    if (rawRequested) {
-      if (rawRequested === 'gemini-3.8-flash' || rawRequested === 'ai-2-pro') {
-        model = 'gemini-3.8-flash';
-      } else if (rawRequested === 'gemini-3.1-pro-preview' || rawRequested === 'ai-3-max') {
-        model = 'gemini-3.1-pro-preview';
-      } else {
-        model = 'gemini-3.5-flash-lite';
-      }
-    } else {
-      model = 'gemini-3.5-flash-lite';
-    }
+    // Preserve requested supported model or alias, defaulting to gemini-3.5-flash-lite
+    const MODEL_ALIASES: Record<string, string> = {
+      'mrtech-ultra-fast': 'gemini-3.5-flash-lite',
+      'ai-1-fast': 'gemini-3.5-flash-lite',
+      'gemini-3.8-flash': 'gemini-3.5-flash-lite',
+      'ai-2-pro': 'gemini-3.5-flash-lite',
+      'ai-3-max': 'gemini-3.1-pro-preview',
+    };
+    const normalizedRequested = typeof rawRequested === 'string' ? rawRequested.trim() : '';
+    const mappedRequested = MODEL_ALIASES[normalizedRequested] || normalizedRequested;
+    const model = (SUPPORTED_GEMINI_CHAT_MODELS as readonly string[]).includes(mappedRequested)
+      ? mappedRequested
+      : 'gemini-3.5-flash-lite';
 
     console.log(`[AI Engine] 🚀 Route: ${pathType} | Model: ${model} | Live Search: ${shouldSearch} | FastMode: ${Boolean(fastMode)}`);
 
@@ -1827,26 +2042,26 @@ app.post('/api/image/generate', async (req, res) => {
       return res.status(400).json({ error: 'Prompt is required' });
     }
 
-    const ai = getGenAI();
-
     const rawPrompt = prompt.trim();
     let visualPrompt = rawPrompt;
 
     // If prompt contains non-ASCII characters (e.g. Malayalam, Hindi, Arabic),
-    // accurately translate to English visual description preserving ONLY what was explicitly requested.
+    // accurately translate to English visual description using multi-key/multi-model failover.
     if (/[^\x00-\x7F]/.test(rawPrompt)) {
       try {
-        const trPromise = ai.models.generateContent({
-          model: 'gemini-3.5-flash-lite',
-          contents: `Translate the following image generation prompt into English with 100% strict fidelity to ONLY what the user explicitly requested.
+        const trPromise = generateContentWithFallback(
+          null,
+          'gemini-3.5-flash-lite',
+          `Translate the following image generation prompt into English with 100% strict fidelity to ONLY what the user explicitly requested.
 Preserve ONLY the exact items, subjects, colors, and attributes requested.
 STRICT RULE: Do NOT add fantasy, futuristic, sci-fi, or any unrequested artistic styles, backgrounds, or extra objects.
 User Prompt: "${rawPrompt}"
 Return ONLY the direct English translation without extra words or quotes.`,
-        });
-        const trTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Translate timeout')), 1500));
-        const trRes: any = await Promise.race([trPromise, trTimeout]);
-        const translated = trRes.text?.trim().replace(/^["']|["']$/g, '');
+          {},
+        );
+        const trTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Translate timeout')), 2500));
+        const trResult: any = await Promise.race([trPromise, trTimeout]);
+        const translated = trResult?.response?.text?.trim().replace(/^["']|["']$/g, '');
         if (translated) {
           visualPrompt = translated;
         }
@@ -1911,37 +2126,55 @@ Return ONLY the direct English translation without extra words or quotes.`,
       height = 1024;
     }
 
-    // If a custom paid image model is explicitly requested, attempt Gemini primary first
+    // If a custom image model is explicitly requested, rotate through image models & API keys with automatic failover
     if (imageModel && imageModel !== 'gemini-3.1-flash-lite-image') {
-      try {
-        const geminiPromise = ai.models.generateContent({
-          model: selectedModel,
-          contents: { parts },
-          config: {
-            imageConfig: {
-              aspectRatio: chosenRatio,
-            },
-          },
-        });
+      const apiPool = getApiKeyPool();
+      const rotatedKeys = getRotatedKeyIndices(apiPool.length);
+      const imageModelsToTry = Array.from(
+        new Set([selectedModel, 'gemini-nano-banana-2.1', 'gemini-3.1-flash-lite-image', 'gemini-3-pro-image'])
+      );
 
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Primary Gemini image model timeout/rate-limit')), 2000)
-        );
+      outerImageLoop:
+      for (const imgModel of imageModelsToTry) {
+        for (const keyIdx of rotatedKeys) {
+          if (getCooldownUntil(keyIdx, imgModel) > Date.now()) {
+            continue;
+          }
+          try {
+            const client = getGenAIClientForKey(apiPool[keyIdx]);
+            const imgPromise = client.models.generateContent({
+              model: imgModel,
+              contents: { parts },
+              config: {
+                imageConfig: {
+                  aspectRatio: chosenRatio,
+                },
+              },
+            });
 
-        const response: any = await Promise.race([geminiPromise, timeoutPromise]);
+            const timeoutPromise = new Promise((_, reject) =>
+              setTimeout(() => reject(new Error('Image model timeout/rate-limit')), 3500)
+            );
 
-        if (response.candidates?.[0]?.content?.parts) {
-          for (const part of response.candidates[0].content.parts) {
-            if (part.inlineData && part.inlineData.data) {
-              imageUrl = `data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`;
-              usedModel = selectedModel;
-            } else if (part.text) {
-              description += part.text;
+            const response: any = await Promise.race([imgPromise, timeoutPromise]);
+
+            if (response.candidates?.[0]?.content?.parts) {
+              for (const part of response.candidates[0].content.parts) {
+                if (part.inlineData && part.inlineData.data) {
+                  imageUrl = `data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`;
+                  usedModel = imgModel;
+                } else if (part.text) {
+                  description += part.text;
+                }
+              }
             }
+            if (imageUrl) break outerImageLoop;
+          } catch (imgErr: any) {
+            const kind = classifyFailoverError(imgErr);
+            markCooldown(keyIdx, imgModel, kind, apiPool.length);
+            console.info(`[Image Engine Failover] Switching from ${imgModel} (slot #${keyIdx + 1}, reason=${kind}).`);
           }
         }
-      } catch (geminiImgErr: any) {
-        console.warn('[Gemini Image] Primary Gemini image generation bypassed/fallback:', geminiImgErr?.message || geminiImgErr);
       }
     }
 
@@ -1982,7 +2215,6 @@ app.post('/api/image/analyze', async (req, res) => {
       return res.status(400).json({ error: 'Image is required' });
     }
 
-    const ai = getGenAI();
     const cleanBase64 = image.includes(',') ? image.split(',')[1] : image;
     const mimeMatch = image.match(/^data:([^;]+);base64,/);
     const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
@@ -1995,8 +2227,8 @@ app.post('/api/image/analyze', async (req, res) => {
     const userPrompt = prompt && prompt.trim().length > 0 ? prompt : defaultPrompt;
 
     const { response } = await generateContentWithFallback(
-      ai,
-      'gemini-3.6-flash',
+      null,
+      'gemini-3.5-flash-lite',
       {
         parts: [
           {
@@ -2034,7 +2266,6 @@ app.post('/api/document/process', async (req, res) => {
       return res.status(400).json({ error: 'File data is required' });
     }
 
-    const ai = getGenAI();
     const cleanBase64 = fileData.includes(',') ? fileData.split(',')[1] : fileData;
 
     let systemTask = 'You are MR TECH AI Document AI. Process this document accurately.';
@@ -2045,8 +2276,8 @@ app.post('/api/document/process', async (req, res) => {
     if (task === 'extract') taskPrompt = 'Extract all structured data, key metrics, dates, and tables from this document.';
 
     const { response } = await generateContentWithFallback(
-      ai,
-      'gemini-3.6-flash',
+      null,
+      'gemini-3.5-flash-lite',
       {
         parts: [
           {
@@ -2084,7 +2315,6 @@ app.post('/api/tools/execute', async (req, res) => {
       return res.status(400).json({ error: 'Input is required' });
     }
 
-    const ai = getGenAI();
     let prompt = '';
     switch (toolId) {
       case 'translator':
@@ -2125,8 +2355,8 @@ app.post('/api/tools/execute', async (req, res) => {
     }
 
     const { response } = await generateContentWithFallback(
-      ai,
-      'gemini-3.6-flash',
+      null,
+      'gemini-3.5-flash-lite',
       prompt,
       {
         systemInstruction: BASE_SYSTEM_INSTRUCTION,
@@ -2163,10 +2393,9 @@ app.post('/api/transcribe', async (req, res) => {
         ? 'Transcribe this English audio verbatim with proper punctuation and capitalization.'
         : 'Transcribe this spoken audio verbatim into text accurately. If it is in Malayalam, output in Malayalam. If English or mixed, transcribe naturally.';
 
-    const ai = getGenAI();
     const { response } = await generateContentWithFallback(
-      ai,
-      'gemini-3.6-flash',
+      null,
+      'gemini-3.5-flash-lite',
       {
         parts: [
           {

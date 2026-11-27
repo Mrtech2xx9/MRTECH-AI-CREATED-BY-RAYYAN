@@ -369,25 +369,23 @@ export interface GoogleSignInOptions {
   mode?: 'auto' | 'popup' | 'redirect';
 }
 
+export const GOOGLE_OAUTH_CLIENT_ID = firebaseConfig.oAuthClientId;
+
 /**
  * Sign in with genuine Google OAuth using Firebase Authentication.
- * Automatically selects popup on desktop and redirect on mobile (Android / iOS),
- * with automatic fallback to redirect if popup is blocked by the browser.
+ * Attempts direct popup on user click gesture; falls back gracefully to redirect
+ * if popup is blocked or environment restricts windows.
  */
 export async function signInWithGoogle(options?: GoogleSignInOptions): Promise<UserProfile | null> {
-  const isMobile =
-    typeof navigator !== 'undefined' &&
-    /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-
-  const forceRedirect = options?.mode === 'redirect' || (options?.mode !== 'popup' && isMobile);
+  const forceRedirect = options?.mode === 'redirect';
 
   if (forceRedirect) {
-    console.info('[Firebase Google Auth] Using signInWithRedirect (Mobile / Redirect flow)...');
+    console.info('[Firebase Google Auth] Explicit redirect mode requested. Redirecting to Google...');
     await signInWithRedirect(auth, googleProvider);
     return null; // Page will redirect to accounts.google.com and return
   }
 
-  // Attempt standard popup on desktop
+  // Attempt standard popup first on all devices during user click gesture
   try {
     const result = await signInWithPopup(auth, googleProvider);
     return await syncUserProfile(result.user, { providerId: 'google.com' });
