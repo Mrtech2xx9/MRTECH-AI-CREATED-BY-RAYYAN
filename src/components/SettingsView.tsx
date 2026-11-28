@@ -39,7 +39,16 @@ import {
   Bot,
   Globe,
   ExternalLink,
+  Server,
+  Loader2,
+  AlertTriangle,
 } from 'lucide-react';
+import {
+  getAppBaseUrl,
+  getApiBaseUrl,
+  setApiBaseUrl,
+  isStaticHostWithoutBackend,
+} from '../utils/apiConfig';
 import {
   DeviceMode,
   ThemeMode,
@@ -126,6 +135,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [widgetTheme, setWidgetTheme] = useState<'dark' | 'light' | 'midnight-blue'>('dark');
   const [widgetGreeting, setWidgetGreeting] = useState('ഹലോ! ഞാൻ MR TECH AI. എന്താണ് സഹായിക്കേണ്ടത്?');
   const [widgetCopiedType, setWidgetCopiedType] = useState<string | null>(null);
+  const [backendUrlInput, setBackendUrlInput] = useState<string>(() => getApiBaseUrl());
+  const [backendTestState, setBackendTestState] = useState<'idle' | 'testing' | 'ok' | 'error'>('idle');
+  const [backendTestMsg, setBackendTestMsg] = useState<string>('');
+
+  const resolvedWidgetOrigin =
+    getAppBaseUrl() || 'https://ais-pre-fwlcrm5obzksnypge4ge3m-923948869532.asia-southeast1.run.app';
+  const cleanWidgetBackend = backendUrlInput.trim().replace(/\/+$/, '');
+
+  const handleTestAndSaveBackend = async () => {
+    const saved = setApiBaseUrl(backendUrlInput);
+    setBackendUrlInput(saved);
+    if (!saved) {
+      setBackendTestState('idle');
+      setBackendTestMsg('Backend URL cleared (using default same-origin /api).');
+      return;
+    }
+    setBackendTestState('testing');
+    setBackendTestMsg('');
+    try {
+      const res = await fetch(`${saved}/api/status`, { signal: AbortSignal.timeout(5000) });
+      if (res.ok) {
+        setBackendTestState('ok');
+        setBackendTestMsg('Connected! AI backend server is live.');
+      } else {
+        setBackendTestState('error');
+        setBackendTestMsg(`Server returned status ${res.status}`);
+      }
+    } catch {
+      setBackendTestState('error');
+      setBackendTestMsg('Could not reach backend URL. Verify it is live and HTTPS.');
+    }
+  };
 
   // Read Aloud & Voice Settings State
   const [availableVoices, setAvailableVoices] = useState<SpeechSynthesisVoice[]>([]);
@@ -1982,6 +2023,48 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </code>{' '}
               ടാഗിന് തൊട്ടുമുകളിൽ പേസ്റ്റ് ചെയ്യുക. ബട്ടൺ ക്ലിക്ക് ചെയ്യുമ്പോൾ സന്ദർശകർക്ക് ഇൻസ്റ്റന്റ് ആയി ചാറ്റ് ചെയ്യാം.
             </div>
+
+            {/* Backend Server URL Setting */}
+            <div className="p-4 rounded-xl bg-slate-950/90 border border-slate-800 flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Server className="w-4 h-4 text-cyan-400" />
+                  <span>Backend Server URL (GitHub Pages / External Widget 405 പരിഹരിക്കാൻ)</span>
+                </span>
+                {isStaticHostWithoutBackend() && !cleanWidgetBackend && (
+                  <span className="text-[11px] font-medium text-amber-300 flex items-center gap-1">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Static Host Detected
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-400">
+                GitHub Pages-ൽ backend ഇല്ലാത്തതിനാൽ, Render / Railway / Cloud Run വഴി deploy ചെയ്ത server URL ഇവിടെ നൽകുക.
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="url"
+                  value={backendUrlInput}
+                  onChange={(e) => setBackendUrlInput(e.target.value)}
+                  placeholder="https://your-mrtech-backend.onrender.com"
+                  className="flex-1 py-2 px-3 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-cyan-500 font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleTestAndSaveBackend}
+                  disabled={backendTestState === 'testing'}
+                  className="px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  {backendTestState === 'testing' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                  <span>Save &amp; Test</span>
+                </button>
+              </div>
+              {backendTestMsg && (
+                <div className={`text-[11px] ${backendTestState === 'ok' ? 'text-emerald-400' : backendTestState === 'error' ? 'text-red-400' : 'text-slate-400'}`}>
+                  {backendTestMsg}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Configuration Options */}
@@ -2057,8 +2140,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </span>
               <button
                 onClick={() => {
-                  const url = `${typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'https://ais-pre-fwlcrm5obzksnypge4ge3m-923948869532.asia-southeast1.run.app'}/widget.js`;
-                  navigator.clipboard.writeText(`<script src="${url}" defer></script>`);
+                  const url = `${resolvedWidgetOrigin}/widget.js`;
+                  const code = cleanWidgetBackend
+                    ? `<script src="${url}" data-api-url="${cleanWidgetBackend}" defer></script>`
+                    : `<script src="${url}" defer></script>`;
+                  navigator.clipboard.writeText(code);
                   setWidgetCopiedType('simple');
                   setTimeout(() => setWidgetCopiedType(null), 2500);
                 }}
@@ -2079,7 +2165,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 font-mono text-xs text-cyan-300 overflow-x-auto">
               <code>
-                {`<script src="${typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'https://ais-pre-fwlcrm5obzksnypge4ge3m-923948869532.asia-southeast1.run.app'}/widget.js" defer></script>`}
+                {cleanWidgetBackend
+                  ? `<script src="${resolvedWidgetOrigin}/widget.js" data-api-url="${cleanWidgetBackend}" defer></script>`
+                  : `<script src="${resolvedWidgetOrigin}/widget.js" defer></script>`}
               </code>
             </div>
           </div>
@@ -2093,13 +2181,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </span>
               <button
                 onClick={() => {
-                  const url = `${typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'https://ais-pre-fwlcrm5obzksnypge4ge3m-923948869532.asia-southeast1.run.app'}/widget.js`;
+                  const url = `${resolvedWidgetOrigin}/widget.js`;
                   const code = `<!-- MR TECH AI Floating Chat Widget -->
 <script 
   src="${url}" 
   data-position="${widgetPosition}" 
   data-theme="${widgetTheme}" 
-  data-greeting="${widgetGreeting}"
+  data-greeting="${widgetGreeting}"${cleanWidgetBackend ? `\n  data-api-url="${cleanWidgetBackend}"` : ''}
   defer>
 </script>`;
                   navigator.clipboard.writeText(code);
@@ -2124,10 +2212,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 font-mono text-xs text-purple-300 overflow-x-auto whitespace-pre">
 {`<!-- MR TECH AI Floating Chat Widget -->
 <script 
-  src="${typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'https://ais-pre-fwlcrm5obzksnypge4ge3m-923948869532.asia-southeast1.run.app'}/widget.js" 
+  src="${resolvedWidgetOrigin}/widget.js" 
   data-position="${widgetPosition}" 
   data-theme="${widgetTheme}" 
-  data-greeting="${widgetGreeting}"
+  data-greeting="${widgetGreeting}"${cleanWidgetBackend ? `\n  data-api-url="${cleanWidgetBackend}"` : ''}
   defer>
 </script>`}
             </pre>
@@ -2142,7 +2230,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </span>
               <button
                 onClick={() => {
-                  const url = `${typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'https://ais-pre-fwlcrm5obzksnypge4ge3m-923948869532.asia-southeast1.run.app'}/?embed=true&mode=widget&theme=${widgetTheme}`;
+                  const url = `${resolvedWidgetOrigin}/?embed=true&mode=widget&theme=${widgetTheme}${
+                    cleanWidgetBackend ? `&api=${encodeURIComponent(cleanWidgetBackend)}` : ''
+                  }`;
                   const code = `<iframe 
   src="${url}" 
   width="100%" 
@@ -2171,7 +2261,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <pre className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 font-mono text-xs text-emerald-300 overflow-x-auto whitespace-pre">
 {`<iframe 
-  src="${typeof window !== 'undefined' && window.location.origin ? window.location.origin : 'https://ais-pre-fwlcrm5obzksnypge4ge3m-923948869532.asia-southeast1.run.app'}/?embed=true&mode=widget&theme=${widgetTheme}" 
+  src="${resolvedWidgetOrigin}/?embed=true&mode=widget&theme=${widgetTheme}${cleanWidgetBackend ? `&api=${encodeURIComponent(cleanWidgetBackend)}` : ''}" 
   width="100%" 
   height="650" 
   style="border: none; border-radius: 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.4);"

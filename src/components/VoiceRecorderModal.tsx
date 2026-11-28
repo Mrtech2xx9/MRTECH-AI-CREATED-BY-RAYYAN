@@ -19,6 +19,7 @@ import {
   Info,
   Upload,
 } from 'lucide-react';
+import { getApiUrl } from '../utils/apiConfig';
 
 interface VoiceRecorderModalProps {
   isOpen: boolean;
@@ -409,7 +410,7 @@ export const VoiceRecorderModal: React.FC<VoiceRecorderModalProps> = ({
         const base64Data = reader.result as string;
 
         try {
-          const res = await fetch('/api/transcribe', {
+          const res = await fetch(getApiUrl('/api/transcribe'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({

@@ -20,12 +20,13 @@
     document.querySelector('script[src*="widget.js"]') ||
     document.querySelector('script[data-mrtech-ai]');
 
-  // Derive host URL from script source, or fallback to current origin
+  // Derive host base URL from script source (preserving GitHub Pages subpaths like /MRTECH-AI-CREATED-BY-RAYYAN)
   let hostUrl = 'https://ais-pre-fwlcrm5obzksnypge4ge3m-923948869532.asia-southeast1.run.app';
   if (currentScript && currentScript.src) {
     try {
       const parsed = new URL(currentScript.src);
-      hostUrl = parsed.origin;
+      const basePath = parsed.pathname.replace(/\/widget\.js$/i, '').replace(/\/+$/, '');
+      hostUrl = `${parsed.origin}${basePath}`;
     } catch (e) {
       // Use default
     }
@@ -39,9 +40,13 @@
   const greeting = (currentScript && currentScript.getAttribute('data-greeting')) || userConfig.greeting || 'ഹലോ! MR TECH AI-യോട് എന്തും ചോദിക്കൂ...';
   const showGreetingBadge = (currentScript && currentScript.getAttribute('data-show-greeting')) !== 'false' && userConfig.showGreeting !== false;
   const buttonTitle = (currentScript && currentScript.getAttribute('data-title')) || userConfig.title || 'MR TECH AI';
+  const apiUrl = (currentScript && currentScript.getAttribute('data-api-url')) || userConfig.apiUrl || '';
 
   // Build target iframe URL
-  const iframeUrl = `${hostUrl}/?embed=true&mode=widget&theme=${encodeURIComponent(theme)}`;
+  let iframeUrl = `${hostUrl}/?embed=true&mode=widget&theme=${encodeURIComponent(theme)}`;
+  if (apiUrl) {
+    iframeUrl += `&api=${encodeURIComponent(apiUrl)}`;
+  }
 
   // Inject CSS Styles
   const styleEl = document.createElement('style');

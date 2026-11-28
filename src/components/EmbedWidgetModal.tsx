@@ -16,7 +16,16 @@ import {
   CheckCircle2,
   HelpCircle,
   X,
+  Server,
+  AlertTriangle,
+  Loader2,
 } from 'lucide-react';
+import {
+  getAppBaseUrl,
+  getApiBaseUrl,
+  setApiBaseUrl,
+  isStaticHostWithoutBackend,
+} from '../utils/apiConfig';
 
 interface EmbedWidgetModalProps {
   isOpen: boolean;
@@ -29,18 +38,52 @@ export const EmbedWidgetModal: React.FC<EmbedWidgetModalProps> = ({ isOpen, onCl
   const [greeting, setGreeting] = useState('ഹലോ! ഞാൻ MR TECH AI. എന്താണ് സഹായിക്കേണ്ടത്?');
   const [copiedType, setCopiedType] = useState<string | null>(null);
   const [activePlatformTab, setActivePlatformTab] = useState<'html' | 'wordpress' | 'react' | 'blogger'>('html');
+  const [backendUrl, setBackendUrl] = useState<string>(() => getApiBaseUrl());
+  const [backendStatus, setBackendStatus] = useState<'idle' | 'testing' | 'ok' | 'error'>('idle');
+  const [backendStatusMsg, setBackendStatusMsg] = useState<string>('');
 
-  // Derive origin from window.location or fallback to production URL
+  const handleSaveBackendUrl = async () => {
+    const saved = setApiBaseUrl(backendUrl);
+    setBackendUrl(saved);
+    if (!saved) {
+      setBackendStatus('idle');
+      setBackendStatusMsg('Cleared custom backend URL (using same-origin /api).');
+      return;
+    }
+    setBackendStatus('testing');
+    setBackendStatusMsg('');
+    try {
+      const res = await fetch(`${saved}/api/status`, { signal: AbortSignal.timeout(5000) });
+      if (res.ok) {
+        setBackendStatus('ok');
+        setBackendStatusMsg('Connected! AI backend server is live and ready.');
+      } else {
+        setBackendStatus('error');
+        setBackendStatusMsg(`Server responded with status ${res.status}`);
+      }
+    } catch {
+      setBackendStatus('error');
+      setBackendStatusMsg('Could not reach backend URL. Verify it is live and HTTPS.');
+    }
+  };
+
+  // Preserve GitHub Pages repository subpath (e.g. https://mrtech2xx9.github.io/MRTECH-AI-CREATED-BY-RAYYAN)
+  const resolvedAppBase = getAppBaseUrl();
   const currentOrigin =
-    typeof window !== 'undefined' && window.location.origin && !window.location.origin.includes('localhost')
-      ? window.location.origin
+    resolvedAppBase && !resolvedAppBase.includes('localhost')
+      ? resolvedAppBase
       : 'https://ais-pre-fwlcrm5obzksnypge4ge3m-923948869532.asia-southeast1.run.app';
 
+  const cleanBackend = backendUrl.trim().replace(/\/+$/, '');
   const scriptUrl = `${currentOrigin}/widget.js`;
-  const iframeUrl = `${currentOrigin}/?embed=true&mode=widget&theme=${theme}`;
+  const iframeUrl = `${currentOrigin}/?embed=true&mode=widget&theme=${theme}${
+    cleanBackend ? `&api=${encodeURIComponent(cleanBackend)}` : ''
+  }`;
 
   // 1-line simple script
-  const simpleScriptCode = `<script src="${scriptUrl}" defer></script>`;
+  const simpleScriptCode = cleanBackend
+    ? `<script src="${scriptUrl}" data-api-url="${cleanBackend}" defer></script>`
+    : `<script src="${scriptUrl}" defer></script>`;
 
   // Customized script code
   const customScriptCode = `<!-- MR TECH AI Floating Chat Widget -->
@@ -48,7 +91,7 @@ export const EmbedWidgetModal: React.FC<EmbedWidgetModalProps> = ({ isOpen, onCl
   src="${scriptUrl}" 
   data-position="${position}" 
   data-theme="${theme}" 
-  data-greeting="${greeting}"
+  data-greeting="${greeting}"${cleanBackend ? `\n  data-api-url="${cleanBackend}"` : ''}
   defer>
 </script>`;
 
@@ -120,6 +163,48 @@ export const EmbedWidgetModal: React.FC<EmbedWidgetModalProps> = ({ isOpen, onCl
                 </code>{' '}
                 ടാഗിന് തൊട്ടുമുകളിൽ പേസ്റ്റ് ചെയ്താൽ മതി! തനിയെ താഴെ വലതുഭാഗത്ത് ഫ്ലോട്ടിംഗ് ചാറ്റ് ബട്ടൺ പ്രത്യക്ഷപ്പെടും.
               </div>
+            </div>
+
+            {/* Backend Server URL Configuration (fixes 405 on GitHub Pages & external widgets) */}
+            <div className="p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <label className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                  <Server className="w-4 h-4 text-cyan-400" />
+                  <span>AI Backend Server URL (GitHub Pages 405 ഒഴിവാക്കാൻ)</span>
+                </label>
+                {isStaticHostWithoutBackend() && !cleanBackend && (
+                  <span className="text-[11px] font-medium text-amber-300 flex items-center gap-1">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    Static Host Detected — Backend URL Required
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                GitHub Pages (<code className="text-slate-300">*.github.io</code>) ഒരു static host ആയതിനാൽ Chat API പ്രവർത്തിക്കാൻ നിങ്ങളുടെ Node server (Render / Railway / Cloud Run) URL ഇവിടെ നൽകുക.
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  type="url"
+                  value={backendUrl}
+                  onChange={(e) => setBackendUrl(e.target.value)}
+                  placeholder="https://your-mrtech-backend.onrender.com"
+                  className="flex-1 py-2 px-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-cyan-500 font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveBackendUrl}
+                  disabled={backendStatus === 'testing'}
+                  className="px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  {backendStatus === 'testing' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                  <span>Save &amp; Test</span>
+                </button>
+              </div>
+              {backendStatusMsg && (
+                <div className={`text-[11px] ${backendStatus === 'ok' ? 'text-emerald-400' : backendStatus === 'error' ? 'text-red-400' : 'text-slate-400'}`}>
+                  {backendStatusMsg}
+                </div>
+              )}
             </div>
 
             {/* Customization Options */}

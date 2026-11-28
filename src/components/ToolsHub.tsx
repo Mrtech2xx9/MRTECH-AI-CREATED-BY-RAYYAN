@@ -21,6 +21,7 @@ import {
   FileCode,
 } from 'lucide-react';
 import { ChatMessageRenderer } from './ChatMessageRenderer';
+import { getApiUrl } from '../utils/apiConfig';
 
 const TOOLS = [
   {
@@ -201,7 +202,7 @@ export const ToolsHub: React.FC<ToolsHubProps> = ({ onOpenEmbedWidgetModal }) =>
         if (!uploadedImage) {
           throw new Error('Please upload an image to analyze.');
         }
-        const res = await fetch('/api/image/analyze', {
+        const res = await fetch(getApiUrl('/api/image/analyze'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -216,7 +217,7 @@ export const ToolsHub: React.FC<ToolsHubProps> = ({ onOpenEmbedWidgetModal }) =>
         if (!uploadedFile) {
           throw new Error('Please upload a document (PDF, TXT, CSV) to analyze.');
         }
-        const res = await fetch('/api/document/process', {
+        const res = await fetch(getApiUrl('/api/document/process'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -233,7 +234,7 @@ export const ToolsHub: React.FC<ToolsHubProps> = ({ onOpenEmbedWidgetModal }) =>
         if (!input.trim()) {
           throw new Error('Please provide input details.');
         }
-        const res = await fetch('/api/tools/execute', {
+        const res = await fetch(getApiUrl('/api/tools/execute'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

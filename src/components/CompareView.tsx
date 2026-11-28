@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Columns, Send, Sparkles, AlertCircle } from 'lucide-react';
 import { ChatMessageRenderer } from './ChatMessageRenderer';
+import { getApiUrl } from '../utils/apiConfig';
 
 export const CompareView: React.FC = () => {
   const [prompt, setPrompt] = useState('');
@@ -23,7 +24,7 @@ export const CompareView: React.FC = () => {
     try {
       // Execute both AI engine calls side-by-side
       const [resA, resB] = await Promise.all([
-        fetch('/api/chat', {
+        fetch(getApiUrl('/api/chat'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -36,7 +37,7 @@ export const CompareView: React.FC = () => {
             stream: false,
           }),
         }),
-        fetch('/api/chat', {
+        fetch(getApiUrl('/api/chat'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

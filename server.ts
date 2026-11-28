@@ -13,7 +13,7 @@ process.on('unhandledRejection', (reason) => {
 });
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // Increase payload limit for multimodal image/document base64 inputs
 app.use(express.json({ limit: '50mb' }));
@@ -23,8 +23,11 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use((req, res, next) => {
   res.removeHeader('X-Frame-Options');
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
   next();
 });
 
@@ -1484,8 +1487,12 @@ app.get('/api/status', (req, res) => {
   });
 });
 
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', app: 'MR TECH AI', timestamp: new Date().toISOString() });
+});
+
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', app: 'MR TECH AI' });
+  res.json({ status: 'ok', app: 'MR TECH AI', timestamp: new Date().toISOString() });
 });
 
 // 2. Real-Time Clock Endpoint
@@ -2031,6 +2038,21 @@ ABSOLUTE RULES:
       },
       () => clientDisconnected,
     );
+
+    if (!clientDisconnected && fullGeneratedText.trim().length === 0) {
+      const fallbackRes = await generateContentWithFallback(ai, model, contents, config);
+      const fallbackText = cleanOutputText(fallbackRes.response.text || '');
+      if (fallbackText.trim().length > 0) {
+        fullGeneratedText = fallbackText;
+        sendEvent({
+          text: fallbackText,
+          groundingMetadata: fallbackRes.response.candidates?.[0]?.groundingMetadata || liveGroundingMetadata,
+          model: formatEngineDisplay(fallbackRes.modelUsed),
+        });
+      } else {
+        sendEvent({ error: 'AI 1 did not receive a response. Please try again.' });
+      }
+    }
 
     if (!res.writableEnded) {
       sendEvent({ done: true, path: pathType, model: formatEngineDisplay(modelUsed) });
@@ -2645,12 +2667,12 @@ app.post('/api/visitor-details', async (req, res) => {
     visitors.unshift(entry);
     saveVisitors(visitors.slice(0, 1000));
 
-    const ownerEmail = (process.env.FEEDBACK_NOT || 'rayyankolliyath@gmail.com').trim();
+    const ownerEmail = (process.env.FEEDBACK_NOT || 'mrtech2xx9@gmail.com').trim();
     const resendKey = (process.env.RESEND_API_KEY || '').trim();
 
     if (resendKey) {
       try {
-        const recipients = Array.from(new Set([ownerEmail, 'rayyankolliyath@gmail.com']));
+        const recipients = Array.from(new Set([ownerEmail, 'mrtech2xx9@gmail.com']));
         await fetch('https://api.resend.com/emails', {
           method: 'POST',
           headers: {

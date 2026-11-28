@@ -28,6 +28,7 @@ import {
 import { KnowledgeDocument, KnowledgeSourceType } from '../types';
 import { analyzeDocumentForTags, normalizeTag, TagSuggestion } from '../utils/tagSuggestion';
 import { ALL_UNIVERSAL_KNOWLEDGE_DOCUMENTS } from '../data/allKnowledgePresets';
+import { getApiUrl } from '../utils/apiConfig';
 
 interface KnowledgeBaseManagerProps {
   documents: KnowledgeDocument[];
@@ -276,7 +277,7 @@ export const KnowledgeBaseManager: React.FC<KnowledgeBaseManagerProps> = ({
     setUrlFetchError(null);
 
     try {
-      const res = await fetch('/api/knowledge/fetch-url', {
+      const res = await fetch(getApiUrl('/api/knowledge/fetch-url'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: formUrl.trim() }),

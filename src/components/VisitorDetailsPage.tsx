@@ -18,12 +18,13 @@ import {
 } from 'lucide-react';
 import { UserProfile, UserType } from '../types';
 import { MrTechLogo } from './MrTechLogo';
+import { getApiUrl } from '../utils/apiConfig';
 
 interface VisitorDetailsPageProps {
   onSuccess: (user: UserProfile) => void;
 }
 
-const OWNER_GMAIL = 'rayyankolliyath@gmail.com';
+const OWNER_GMAIL = 'mrtech2xx9@gmail.com';
 const ADMIN_EMAILS = ['rayyankolliyath@gmail.com', 'mrtech2xx9@gmail.com'];
 
 const USER_TYPES: Array<{
@@ -71,7 +72,7 @@ async function dispatchDetailsToGmail(payload: {
 
   // 1. Backend notification endpoint (works when Node/Express server is running)
   tasks.push(
-    fetch('/api/visitor-details', {
+    fetch(getApiUrl('/api/visitor-details'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

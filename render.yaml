@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: mrtech-ai-backend
+    runtime: node
+    plan: free
+    buildCommand: npm install && VITE_BASE=/ npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: FEEDBACK_NOT
+        value: mrtech2xx9@gmail.com

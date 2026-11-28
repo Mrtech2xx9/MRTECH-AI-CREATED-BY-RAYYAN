@@ -17,6 +17,7 @@ import {
 import { UserProfile, DeviceMode, UserReview } from '../types';
 import { submitReviewToFirestore } from '../services/firebase';
 import { AuthModal } from './AuthModal';
+import { getApiUrl } from '../utils/apiConfig';
 
 const ADMIN_EMAIL = 'mrtech2xx9@gmail.com';
 
@@ -133,7 +134,7 @@ Platform: ${deviceMode}
 
       // 2. Also back up to local storage or server endpoint if available
       try {
-        await fetch('/api/feedback', {
+        await fetch(getApiUrl('/api/feedback'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

@@ -65,6 +65,7 @@ import {
   isTypingSoundEnabled,
   setTypingSoundEnabled,
 } from '../utils/soundEffects';
+import { getApiUrl, isStaticHostWithoutBackend } from '../utils/apiConfig';
 
 interface ChatViewProps {
   conversation: Conversation;
@@ -120,6 +121,9 @@ function cleanDisplayError(msg: string): string {
   }
 
   const lower = cleaned.toLowerCase();
+  if (lower.includes('405') || lower.includes('method not allowed')) {
+    return 'GitHub Pages പോലുള്ള static വെബ്സൈറ്റിൽ AI backend server ഇല്ലാത്തതിനാലാണ് 405 Error വരുന്നത്. Settings -> Website Widget-ൽ നിങ്ങളുടെ live Backend Server URL നൽകുക, അല്ലെങ്കിൽ Node server (Render / Railway / Cloud Run) വഴി host ചെയ്യുക.';
+  }
   if (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('load failed') || lower.includes('network request failed')) {
     return 'Unable to reach the server. The connection was temporarily interrupted. Please try again.';
   }
@@ -917,7 +921,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
     if (detectedImagePrompt) {
       try {
-        const res = await fetch('/api/image/generate', {
+        const res = await fetch(getApiUrl('/api/image/generate'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ prompt: detectedImagePrompt, aspectRatio: '1:1', style: 'Exact' }),
@@ -1034,7 +1038,7 @@ ${customInstructions.responseStyle ? `Response Style Preference: ${customInstruc
 
       const fetchWithRetry = async (attempt = 0): Promise<Response> => {
         try {
-          const res = await fetch('/api/chat', {
+          const res = await fetch(getApiUrl('/api/chat'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             signal: controller.signal,
@@ -1074,6 +1078,11 @@ ${customInstructions.responseStyle ? `Response Style Preference: ${customInstruc
       const response = await fetchWithRetry();
 
       if (!response.ok) {
+        if (response.status === 405 || (response.status === 404 && isStaticHostWithoutBackend())) {
+          throw new Error(
+            'GitHub Pages പോലുള്ള static ഹോസ്റ്റിൽ AI backend server ഇല്ലാത്തതിനാൽ 405 Error വന്നു. Settings -> Website Widget-ൽ live Backend Server URL ചേർക്കുക, അല്ലെങ്കിൽ Render/Railway/Cloud Run വഴി app deploy ചെയ്യുക.'
+          );
+        }
         const errJson = await response.json().catch(() => ({}));
         throw new Error(errJson.error || `Server returned error ${response.status}`);
       }
@@ -1084,6 +1093,7 @@ ${customInstructions.responseStyle ? `Response Style Preference: ${customInstruc
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
+      let sseBuffer = '';
       streamedText = '';
       let collectedSources: any[] = [];
       let resolvedModel = currentModel;
@@ -1096,94 +1106,119 @@ ${customInstructions.responseStyle ? `Response Style Preference: ${customInstruc
       setStreamingMessageId(newAssistantMessage.id);
       setStreamingText('');
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      const processSseLine = (line: string): boolean => {
+        if (!line.startsWith('data: ')) return false;
+        const dataStr = line.replace('data: ', '').trim();
+        if (!dataStr || dataStr === '[DONE]' || dataStr === '{"done":true}') return true;
 
-        const chunk = decoder.decode(value, { stream: true });
-        const lines = chunk.split('\n');
-
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const dataStr = line.replace('data: ', '').trim();
-            if (dataStr === '[DONE]' || dataStr === '{"done":true}') break;
-
-            try {
-              const parsed = JSON.parse(dataStr);
-              if (parsed.error) {
-                throw new Error(cleanDisplayError(parsed.error));
-              }
-              if (parsed.type === 'start') {
-                if (parsed.path) {
-                  resolvedRoutePath = parsed.path;
-                  setActiveRoutePath(parsed.path);
-                }
-                if (parsed.model) {
-                  resolvedModel = parsed.model;
-                }
-                if (parsed.cached) {
-                  isCachedResponse = true;
-                }
-                if (parsed.isLiveSearch) {
-                  setGenerationStage('searching');
-                  setTimeout(() => {
-                    setGenerationStage((prev) => (prev === 'searching' ? 'checking_sources' : prev));
-                  }, 400);
-                } else {
-                  setGenerationStage('thinking');
-                }
-              }
-              if (parsed.model) {
-                resolvedModel = parsed.model;
-              }
-              if (parsed.path) {
-                resolvedRoutePath = parsed.path;
-              }
-              if (parsed.cached) {
-                isCachedResponse = true;
-              }
-              if (parsed.text) {
-                setGenerationStage('generating');
-                playStreamTick();
-                streamedText += cleanOutputText(parsed.text);
-
-                // 60fps instant local UI rendering with zero latency
-                setStreamingText(streamedText);
-
-                // Throttle heavy parent state & localStorage writes to every 300ms
-                const now = Date.now();
-                if (now - lastThrottledSync > 300) {
-                  lastThrottledSync = now;
-                  onUpdateConversation({
-                    ...conversation,
-                    title: newTitle,
-                    messages: [
-                      ...cleanHistory,
-                      newUserMessage,
-                      {
-                        ...newAssistantMessage,
-                        content: streamedText,
-                        isStreaming: true,
-                        fastMode: resolvedRoutePath === 'FAST_PATH' || Boolean(fastMode),
-                        modelUsed: resolvedModel,
-                        routePath: resolvedRoutePath,
-                        isCached: isCachedResponse,
-                      },
-                    ],
-                    updatedAt: new Date().toISOString(),
-                  });
-                }
-              }
-              if (parsed.groundingSources) {
-                collectedSources = parsed.groundingSources;
-              }
-            } catch (e: any) {
-              if (e.message && !e.message.includes('JSON at position') && !e.message.includes('Unexpected end of JSON')) {
-                throw e;
-              }
+        try {
+          const parsed = JSON.parse(dataStr);
+          if (parsed.error) {
+            throw new Error(cleanDisplayError(parsed.error));
+          }
+          if (parsed.type === 'start') {
+            if (parsed.path) {
+              resolvedRoutePath = parsed.path;
+              setActiveRoutePath(parsed.path);
+            }
+            if (parsed.model) {
+              resolvedModel = parsed.model;
+            }
+            if (parsed.cached) {
+              isCachedResponse = true;
+            }
+            if (parsed.isLiveSearch) {
+              setGenerationStage('searching');
+              setTimeout(() => {
+                setGenerationStage((prev) => (prev === 'searching' ? 'checking_sources' : prev));
+              }, 400);
+            } else {
+              setGenerationStage('thinking');
             }
           }
+          if (parsed.model) {
+            resolvedModel = parsed.model;
+          }
+          if (parsed.path) {
+            resolvedRoutePath = parsed.path;
+          }
+          if (parsed.cached) {
+            isCachedResponse = true;
+          }
+          if (parsed.text) {
+            setGenerationStage('generating');
+            playStreamTick();
+            streamedText += cleanOutputText(parsed.text);
+
+            // 60fps instant local UI rendering with zero latency
+            setStreamingText(streamedText);
+
+            // Throttle heavy parent state & localStorage writes to every 300ms
+            const now = Date.now();
+            if (now - lastThrottledSync > 300) {
+              lastThrottledSync = now;
+              onUpdateConversation({
+                ...conversation,
+                title: newTitle,
+                messages: [
+                  ...cleanHistory,
+                  newUserMessage,
+                  {
+                    ...newAssistantMessage,
+                    content: streamedText,
+                    isStreaming: true,
+                    fastMode: resolvedRoutePath === 'FAST_PATH' || Boolean(fastMode),
+                    modelUsed: resolvedModel,
+                    routePath: resolvedRoutePath,
+                    isCached: isCachedResponse,
+                  },
+                ],
+                updatedAt: new Date().toISOString(),
+              });
+            }
+          }
+          if (parsed.groundingSources) {
+            collectedSources = parsed.groundingSources;
+          }
+          if (parsed.done) {
+            return true;
+          }
+        } catch (e: any) {
+          if (e.message && !e.message.includes('JSON at position') && !e.message.includes('Unexpected end of JSON')) {
+            throw e;
+          }
         }
+        return false;
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          sseBuffer += decoder.decode();
+          if (sseBuffer.trim()) {
+            for (const tailLine of sseBuffer.split('\n')) {
+              processSseLine(tailLine);
+            }
+          }
+          break;
+        }
+
+        sseBuffer += decoder.decode(value, { stream: true });
+        const lines = sseBuffer.split('\n');
+        sseBuffer = lines.pop() || '';
+
+        let reachedDone = false;
+        for (const line of lines) {
+          if (processSseLine(line)) {
+            reachedDone = true;
+            break;
+          }
+        }
+        if (reachedDone) break;
+      }
+
+      if (!streamedText.trim()) {
+        throw new Error('No response was returned by the AI engine. Please try again.');
       }
 
       // Finish streaming successfully
@@ -1196,7 +1231,7 @@ ${customInstructions.responseStyle ? `Response Style Preference: ${customInstruc
           newUserMessage,
           {
             ...newAssistantMessage,
-            content: streamedText || 'Response received from AI 1.',
+            content: streamedText,
             isStreaming: false,
             groundingSources: collectedSources.length > 0 ? collectedSources : undefined,
             fastMode: resolvedRoutePath === 'FAST_PATH' || Boolean(fastMode),
@@ -2459,7 +2494,7 @@ ${customInstructions.responseStyle ? `Response Style Preference: ${customInstruc
                   stopVoiceDictation();
                   return;
                 }
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   handleSend();
                 } else if (e.key !== 'Shift' && e.key !== 'Control' && e.key !== 'Alt') {
